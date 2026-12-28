@@ -12,7 +12,7 @@
       <div class="brand">
         <span class="brand-icon">🪑</span>
         <div>
-          <h1>AI 圓桌會議室 <span class="ver-tag">v2.0</span></h1>
+          <h1>AI 圓桌會議室 <span class="ver-tag">v2.1</span></h1>
           <p class="subtitle">通用型免 API 多 AI 圓桌討論・辯論・決策主持台</p>
         </div>
       </div>
@@ -67,6 +67,34 @@
         rows="3"
         placeholder="例如：我們團隊準備開發一個跨平台 SaaS 產品，應該選擇 Next.js 還是 Flutter Web？請比較開發成本、SEO 與長期維護風險。"
       ></textarea>
+
+      <!-- 開局背景文件 (.md / .txt) 附加列 -->
+      <div class="bg-file-bar">
+        <input
+          type="file"
+          id="bgFileInput"
+          class="hidden"
+          accept=".md,.markdown,.txt,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.xml"
+        />
+        <button id="btnPickBgFile" class="btn-ghost btn-xs" type="button" title="選取本機 .md 或 .txt 背景資料，於第 1 輪自動同步上傳給所有參與 AI">
+          📎 附加開局背景 .md / .txt 檔
+        </button>
+        <div id="bgFileChip" class="bg-file-chip hidden">
+          <span id="bgFileNameLabel" class="bg-file-name"></span>
+          <button id="btnPreUploadBgFile" class="btn-secondary btn-xs" type="button" title="立即將此檔案同步掛載至所有已開啟的 AI 輸入框">📤 立即同步傳檔</button>
+          <button id="btnClearBgFile" class="btn-ghost btn-xs" type="button" title="移除附件">✕</button>
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label" for="relayModeSelect">跨輪轉發策略（解決多輪字數過長問題）</label>
+        <select id="relayModeSelect">
+          <option value="summary">✂️ 精華摘要轉發（推薦：AI 寫完整分析＋僅轉發 120 字核心摘要）</option>
+          <option value="hybrid_md">📎 智慧混合（轉發超過 1,200 字自動打包 .md 檔上傳，否則貼文字）</option>
+          <option value="always_md">📄 每輪皆打包成 .md 檔案上傳給各 AI</option>
+          <option value="full">📝 完整全文貼上（僅適合短篇或少輪數討論）</option>
+        </select>
+      </div>
 
       <div class="grid-2">
         <div>
@@ -141,11 +169,17 @@
         </div>
       </div>
 
-      <div class="summary-row">
-        <select id="summarizerSelect" title="選擇負責統整全場觀點的主席 AI"></select>
-        <button id="btnSummarize" class="btn-accent btn-nowrap" disabled>
-          📝 一鍵統整結論
-        </button>
+      <div class="summary-section">
+        <div class="summary-row">
+          <select id="summarizerSelect" title="選擇負責統整全場觀點的主席 AI"></select>
+          <button id="btnSummarize" class="btn-accent btn-nowrap" disabled>
+            📝 一鍵統整結論
+          </button>
+        </div>
+        <label class="checkbox-inline" title="勾選後會將整場完整逐字稿打包成 .md 檔案上傳給主席 AI，不受對話框字數限制">
+          <input type="checkbox" id="chkSummaryAsMd" checked />
+          <span>總結時自動將全場完整逐字稿打包成 <code>.md</code> 檔上傳給主席 AI</span>
+        </label>
       </div>
     </section>
 

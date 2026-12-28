@@ -18,6 +18,9 @@ const state = {
   roundsHistory: [],
   transcriptEntries: [],
 
+  // 開局背景文件 (.md / .txt)：{ name, content, sizeBytes, preUploaded }
+  bgFile: null,
+
   // Modal 暫存陣容
   draftSeats: []
 };
@@ -38,6 +41,13 @@ const els = {
   slotsContainer: document.getElementById('slotsContainer'),
 
   topicInput: document.getElementById('topicInput'),
+  bgFileInput: document.getElementById('bgFileInput'),
+  btnPickBgFile: document.getElementById('btnPickBgFile'),
+  bgFileChip: document.getElementById('bgFileChip'),
+  bgFileNameLabel: document.getElementById('bgFileNameLabel'),
+  btnPreUploadBgFile: document.getElementById('btnPreUploadBgFile'),
+  btnClearBgFile: document.getElementById('btnClearBgFile'),
+  relayModeSelect: document.getElementById('relayModeSelect'),
   styleSelect: document.getElementById('styleSelect'),
   turnOrderSelect: document.getElementById('turnOrderSelect'),
   roundsInput: document.getElementById('roundsInput'),
@@ -54,6 +64,7 @@ const els = {
   btnNextRound: document.getElementById('btnNextRound'),
   summarizerSelect: document.getElementById('summarizerSelect'),
   btnSummarize: document.getElementById('btnSummarize'),
+  chkSummaryAsMd: document.getElementById('chkSummaryAsMd'),
 
   roundCounterBadge: document.getElementById('roundCounterBadge'),
   transcriptList: document.getElementById('transcriptList'),
@@ -159,12 +170,14 @@ async function loadSavedState() {
   if (data.savedSettingsV2) {
     const cfg = data.savedSettingsV2;
     if (cfg.topic) els.topicInput.value = cfg.topic;
+    if (cfg.relayMode) els.relayModeSelect.value = cfg.relayMode;
     if (cfg.style) els.styleSelect.value = cfg.style;
     if (cfg.turnOrder) els.turnOrderSelect.value = cfg.turnOrder;
     if (cfg.rounds) els.roundsInput.value = cfg.rounds;
     if (cfg.wordLimit) els.wordLimitInput.value = cfg.wordLimit;
     if (cfg.stableSec) els.stableSecInput.value = cfg.stableSec;
     if (cfg.extraRule) els.extraRuleInput.value = cfg.extraRule;
+    if (typeof cfg.summaryAsMd === 'boolean') els.chkSummaryAsMd.checked = cfg.summaryAsMd;
   }
 
   // 還原上次未清空的討論紀錄（避免誤關視窗遺失內容）
@@ -203,12 +216,14 @@ function saveSettings() {
   chrome.storage.local.set({
     savedSettingsV2: {
       topic: els.topicInput.value,
+      relayMode: els.relayModeSelect.value,
       style: els.styleSelect.value,
       turnOrder: els.turnOrderSelect.value,
       rounds: Number(els.roundsInput.value) || 3,
       wordLimit: Number(els.wordLimitInput.value) || 300,
       stableSec: Number(els.stableSecInput.value) || 4,
-      extraRule: els.extraRuleInput.value
+      extraRule: els.extraRuleInput.value,
+      summaryAsMd: els.chkSummaryAsMd.checked
     }
   });
 }
@@ -989,7 +1004,56 @@ async function arrangeWorkspace(includeConsoleDock = true) {
   setTimeout(() => refreshTabsAndStatus(), 3800);
 }
 
-// ==================== 提示詞模板組裝器（含角色人設與投票模式） ====================
+// ==================== 精華摘要擷取、提示詞組裝與 .md 檔案打包 ====================
+function extractCoreSummary(fullText, maxFallbackChars = 260) {
+  const raw = (fullText || '').trim();
+  if (!raw) return '';
+
+  // Tier 1: 標準標籤 [核心摘要] ... [/核心摘要] 或 【核心摘要】 ... 【/核心摘要】
+  const tagRegex =
+    /(?:\[|【)(?:📌\s*)?(?:本輪)?核心(?:論點)?摘要(?:\]|】)\s*([\s\S]*?)(?:(?:\[|【)\/(?:📌\s*)?(?:本輪)?核心(?:論點)?摘要(?:\]|】)|$)/i;
+  const tagMatch = raw.match(tagRegex);
+  if (tagMatch && tagMatch[1] && tagMatch[1].trim().length >= 12) {
+    return truncateForPrompt(tagMatch[1].trim(), 360);
+  }
+
+  // Tier 2: Markdown 標題 ### 📌 核心摘要
+  const headingRegex = /(?:^|\n)#{1,4}\s*(?:📌\s*)?(?:本輪)?核心(?:論點)?摘要[:：]?\s*\n([\s\S]+)$/i;
+  const headingMatch = raw.match(headingRegex);
+  if (headingMatch && headingMatch[1] && headingMatch[1].trim().length >= 12) {
+    return truncateForPrompt(headingMatch[1].trim(), 360);
+  }
+
+  // Tier 3: 粗體標籤 **核心摘要**：...
+  const boldRegex = /(?:^|\n)\*\*(?:📌\s*)?(?:本輪)?核心(?:論點)?摘要\*\*[:：]?\s*([\s\S]+)$/i;
+  const boldMatch = raw.match(boldRegex);
+  if (boldMatch && boldMatch[1] && boldMatch[1].trim().length >= 12) {
+    return truncateForPrompt(boldMatch[1].trim(), 360);
+  }
+
+  // Tier 4: 智慧保底 — 若模型未輸出標籤，優先抽取列點骨架或結尾重點段落
+  if (raw.length <= maxFallbackChars) return raw;
+  const bullets = raw
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /^([-*•]|\d+\.)\s+\S+/.test(l));
+  if (bullets.length > 0) {
+    const joined = bullets.slice(0, 4).join('\n');
+    return truncateForPrompt(joined, maxFallbackChars);
+  }
+  return truncateForPrompt(raw, maxFallbackChars);
+}
+
+const DUAL_LAYER_SUMMARY_INSTRUCTION = [
+  `【雙層回覆格式要求（極重要）】：`,
+  `1. 先撰寫你的完整分析與具體論據（保留在畫面上供人類閱讀）。`,
+  `2. 在回覆的最末端，請務必附上以下固定標記區塊（供其他參與 AI 下一輪快速閱讀，嚴格濃縮在 120 字、3 點以內，只寫核心論點或反駁，禁止客套話）：`,
+  `[核心摘要]`,
+  `- 核心重點 1`,
+  `- 核心重點 2`,
+  `[/核心摘要]`
+].join('\n');
+
 function getSeatPersonaInstruction(seat) {
   if (seat.personaId === 'custom' && seat.customPersona) {
     return `你的專屬角色人設為：【${seat.customPersona}】。請全程從此角色的專業視角出發分析與發言。`;
@@ -998,53 +1062,77 @@ function getSeatPersonaInstruction(seat) {
   return preset && preset.prompt ? preset.prompt : '';
 }
 
-function buildPromptForSeat({
+function buildPayloadForSeat({
   seat,
   allParticipantNames,
   round,
   topic,
   style,
+  relayMode,
   wordLimit,
   extraRule,
   otherViews,
-  interjection
+  interjection,
+  roundOneBgFile
 }) {
   const personaLine = getSeatPersonaInstruction(seat);
   const extraRuleLine = extraRule ? `【全局附加規則】：${extraRule}` : '';
   const interjectBlock = interjection
     ? `【主持人特別追問／本輪指定方向】：「${interjection}」\n請務必優先回應主持人的追問。`
     : '';
+  const summaryFormatBlock = relayMode === 'summary' ? DUAL_LAYER_SUMMARY_INSTRUCTION : '';
 
   // 第一輪（或尚無其他 AI 發言時）
   if (otherViews.length === 0) {
+    const bgFileNotice = roundOneBgFile
+      ? `📎 【背景文件已附上】：請先詳閱隨附的「${roundOneBgFile.name}」檔案內容，並以此作為本場討論的核心依據。`
+      : '';
+
     const modeOpening = {
-      roundtable: `請發表你的第一輪核心觀點（控制在 ${wordLimit} 字以內，角度鮮明、條理清晰，直接切入重點，無需寒暄）。`,
+      roundtable: `請發表你的第一輪核心觀點（詳細分析控制在 ${wordLimit} 字以內，角度鮮明、條理清晰，直接切入重點，無需寒暄）。`,
       debate: `這是一場多方立場交鋒辯論。請鮮明提出你的第一輪核心主張與關鍵論據（控制在 ${wordLimit} 字以內，論點犀利具體，無需客套開場）。`,
       co_create: `這是一場方案共創會議。請提出你的第一版具體構想與執行框架（控制在 ${wordLimit} 字以內，直接列出關鍵設計與步驟）。`,
       vote: `這是一場結構化決策評估與投票。請在 ${wordLimit} 字以內明確給出：\n1. 【本輪投票立場】：明確表態你支持哪個選項或方向（不可模稜兩可）。\n2. 【信心指數】：0%～100%。\n3. 【三大關鍵理由】：支撐你投票決定的核心依據與潛在風險提醒。`
     };
 
-    return [
+    const promptText = [
       `我們正在進行一場由多位 AI（${allParticipantNames.join('、')}）共同參與的圓桌會議。你是【${seat.name}】。`,
       personaLine,
       `討論題目：「${topic}」`,
+      bgFileNotice,
       interjectBlock,
       extraRuleLine,
-      modeOpening[style] || modeOpening.roundtable
+      modeOpening[style] || modeOpening.roundtable,
+      summaryFormatBlock
     ]
       .filter(Boolean)
       .join('\n\n');
+
+    return {
+      promptText,
+      fileAttachment: roundOneBgFile
+        ? { name: roundOneBgFile.name, content: roundOneBgFile.content }
+        : null
+    };
   }
 
   // 第 2~N 輪（或輪流接力的後續席位）
+  const isSummaryRelay = relayMode === 'summary';
+  const viewHeaderLabel = isSummaryRelay ? '的核心論點摘要' : '的最新發言';
+  const perViewLimit = isSummaryRelay ? 420 : 2500;
+
   const viewsFormatted = otherViews
-    .map((v) => `--- 【${v.name} 的最新發言】 ---\n${truncateForPrompt(v.text, 2000)}`)
+    .map((v) => `### 【${v.name}${viewHeaderLabel}】\n${truncateForPrompt(v.text, perViewLimit)}`)
     .join('\n\n');
+
+  // 判斷本輪是否應改以 .md 附件檔案上傳對手觀點
+  const shouldAttachPeerMd =
+    relayMode === 'always_md' || (relayMode === 'hybrid_md' && viewsFormatted.length > 1200);
 
   const modeFollowup = {
     roundtable: [
-      `請你以【${seat.name}】身份深入回應（控制在 ${wordLimit} 字以內）：`,
-      `1. 明確指出上述其他參與者觀點中忽略的盲點、潛在矛盾或可質疑的假設（切勿單純客套附和「說得很好／我同意」）。`,
+      `請你以【${seat.name}】身份深入回應（詳細分析控制在 ${wordLimit} 字以內）：`,
+      `1. 明確指出其他參與者觀點中忽略的盲點、潛在矛盾或可質疑的假設（切勿單純客套附和「說得很好／我同意」）。`,
       `2. 吸收對方有價值的部分，提出更深一層的洞見或具體推進方案。`
     ].join('\n'),
     debate: [
@@ -1054,7 +1142,7 @@ function buildPromptForSeat({
     ].join('\n'),
     co_create: [
       `請你以【${seat.name}】身份進行方案迭代升級（控制在 ${wordLimit} 字以內）：`,
-      `1. 挑出上述方案在實務落地上的 1～2 個致命缺陷或遺漏細節。`,
+      `1. 挑出其他參與者方案在實務落地上的 1～2 個致命缺陷或遺漏細節。`,
       `2. 融合各方優點，給出修訂後更具體、可直接執行的改良版方案。`
     ].join('\n'),
     vote: [
@@ -1065,39 +1153,99 @@ function buildPromptForSeat({
     ].join('\n')
   };
 
-  return [
+  if (shouldAttachPeerMd) {
+    const mdFileName = `round_${round}_peer_views.md`;
+    const mdDoc = [
+      `# AI 圓桌會議 — 第 ${round} 輪其他參與者最新觀點`,
+      ``,
+      `- **討論題目**：${topic}`,
+      ``,
+      `---`,
+      ``,
+      viewsFormatted
+    ].join('\n');
+
+    const shortPrompt = [
+      `【AI 圓桌會議 — 第 ${round} 輪】題目：「${topic}」`,
+      personaLine,
+      `📎 其他參與者剛才的最新發言已整理於隨附的檔案「${mdFileName}」中，請先詳閱該附件內容。`,
+      interjectBlock,
+      extraRuleLine,
+      modeFollowup[style] || modeFollowup.roundtable,
+      summaryFormatBlock
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    return {
+      promptText: shortPrompt,
+      fileAttachment: { name: mdFileName, content: mdDoc }
+    };
+  }
+
+  const inlinePrompt = [
     `【AI 圓桌會議 — 第 ${round} 輪】題目：「${topic}」`,
     personaLine,
-    `以下是其他參與者剛才的最新發言：\n\n${viewsFormatted}`,
+    `以下是其他參與者剛才${isSummaryRelay ? '濃縮後的核心重點摘要' : '的最新發言'}：\n\n${viewsFormatted}`,
     interjectBlock,
     extraRuleLine,
-    modeFollowup[style] || modeFollowup.roundtable
+    modeFollowup[style] || modeFollowup.roundtable,
+    summaryFormatBlock
   ]
     .filter(Boolean)
     .join('\n\n');
+
+  return {
+    promptText: inlinePrompt,
+    fileAttachment: null
+  };
 }
 
-function buildSummaryPrompt({ topic, style, transcriptEntries, extraRule }) {
+function buildSummaryPayload({ topic, style, transcriptEntries, extraRule, attachAsMd }) {
+  const voteSection =
+    style === 'vote'
+      ? `1. **最終投票統計與立場變化**：列出每位 AI 最終投給哪個選項、信心指數與是否曾改變立場。\n`
+      : `1. **全場核心共識**：各方一致認同的關鍵結論。\n`;
+
+  const taskInstruction = `${voteSection}2. **關鍵分歧與取捨權衡**：各方爭論的核心衝突點，以及在不同前提條件下該如何抉擇。\n3. **綜合最佳行動建議**：融合全場精華後的具體下一步執行清單。`;
+
+  if (attachAsMd) {
+    const fullMd = formatTranscriptMarkdown();
+    const fileName = 'roundtable_full_transcript.md';
+    const promptText = [
+      `我們剛完成了一場關於「${topic}」的多輪 AI 圓桌會議。`,
+      `📎 整場討論各輪次的完整發言逐字稿已打包於隨附的「${fileName}」檔案中，請完整閱讀該附件。`,
+      extraRule ? `【附加規則】：${extraRule}` : '',
+      `請你擔任本場圓桌會議的「總結主席」，撰寫一份結構清晰、具高度決策價值的最終總結報告：`,
+      taskInstruction
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    return {
+      promptText,
+      fileAttachment: { name: fileName, content: fullMd }
+    };
+  }
+
   const historyText = transcriptEntries
     .filter((e) => e.slot !== 'summary')
     .slice(-18)
     .map((e) => `【第 ${e.round} 輪 - ${e.speaker}】：\n${truncateForPrompt(e.text, 1500)}`)
     .join('\n\n');
 
-  const voteSection =
-    style === 'vote'
-      ? `1. **最終投票統計與立場變化**：列出每位 AI 最終投給哪個選項、信心指數與是否曾改變立場。\n`
-      : `1. **全場核心共識**：各方一致認同的關鍵結論。\n`;
-
-  return [
-    `我們剛完成了一場關於「${topic}」的多輪 AI 圓桌會議。以下是各輪核心發言紀錄：`,
-    historyText,
-    extraRule ? `【附加規則】：${extraRule}` : '',
-    `請你擔任本場圓桌會議的「總結主席」，撰寫一份結構清晰、具高度決策價值的最終總結報告：`,
-    `${voteSection}2. **關鍵分歧與取捨權衡**：各方爭論的核心衝突點，以及在不同前提條件下該如何抉擇。\n3. **綜合最佳行動建議**：融合全場精華後的具體下一步執行清單。`
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  return {
+    promptText: [
+      `我們剛完成了一場關於「${topic}」的多輪 AI 圓桌會議。以下是各輪核心發言紀錄：`,
+      historyText,
+      extraRule ? `【附加規則】：${extraRule}` : '',
+      `請你擔任本場圓桌會議的「總結主席」，撰寫一份結構清晰、具高度決策價值的最終總結報告：`,
+      taskInstruction
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    fileAttachment: null
+  };
 }
 
 function truncateForPrompt(str, maxChars) {
@@ -1107,14 +1255,19 @@ function truncateForPrompt(str, maxChars) {
 }
 
 // ==================== 單一席位發送、等待與防卡死救援控制 ====================
-async function sendAndWaitReply(seat, promptText, roundLabel, stableSec) {
+async function sendAndWaitReply(seat, promptText, roundLabel, stableSec, fileAttachment = null) {
   state.seatRuntimeControls[seat.seatId] = { forceGrab: false, skip: false };
-  setSeatBadge(seat.seatId, '🟡 傳送提示詞...', 'working');
+  setSeatBadge(
+    seat.seatId,
+    fileAttachment ? '📎 上載 .md 並傳送...' : '🟡 傳送提示詞...',
+    'working'
+  );
 
   try {
     const sendRes = await sendToSeatTab(seat, {
       action: 'PREPARE_AND_SEND',
-      text: promptText
+      text: promptText,
+      fileAttachment
     });
 
     if (!sendRes || !sendRes.ok) {
@@ -1232,10 +1385,15 @@ async function executeSingleRound(roundNumber, interjectionText = '') {
   const activeSeats = state.seats.filter((s) => s.enabled);
   const allNames = activeSeats.map((s) => s.name);
   const style = els.styleSelect.value;
+  const relayMode = els.relayModeSelect.value;
   const turnOrder = els.turnOrderSelect.value;
   const wordLimit = Number(els.wordLimitInput.value) || 300;
   const stableSec = Number(els.stableSecInput.value) || 4;
   const extraRule = els.extraRuleInput.value.trim();
+
+  // 若為第 1 輪且有附加尚未預先上傳的背景文件，本輪自動同步掛載給所有 AI
+  const roundOneBgFile =
+    roundNumber === 1 && state.bgFile && !state.bgFile.preUploaded ? state.bgFile : null;
 
   state.currentRound = roundNumber;
   els.roundCounterBadge.textContent = `第 ${roundNumber} 輪進行中`;
@@ -1244,6 +1402,17 @@ async function executeSingleRound(roundNumber, interjectionText = '') {
   const prevRoundObj =
     state.roundsHistory.length > 0 ? state.roundsHistory[state.roundsHistory.length - 1] : null;
   const currentRoundReplies = {};
+  const currentRoundSummaries = {};
+
+  const pickRelayedViewText = (roundObj, targetSeatId) => {
+    if (!roundObj || !roundObj.replies || !roundObj.replies[targetSeatId]) return '';
+    if (relayMode === 'summary') {
+      return (
+        roundObj.summaries?.[targetSeatId] || extractCoreSummary(roundObj.replies[targetSeatId])
+      );
+    }
+    return roundObj.replies[targetSeatId];
+  };
 
   if (turnOrder === 'parallel') {
     setGlobalStatus(`第 ${roundNumber} 輪：正在同步向 ${activeSeats.length} 個 AI 傳送並收集觀點...`, 'running');
@@ -1254,33 +1423,47 @@ async function executeSingleRound(roundNumber, interjectionText = '') {
       if (prevRoundObj) {
         activeSeats.forEach((other) => {
           if (other.seatId !== seat.seatId && prevRoundObj.replies[other.seatId]) {
-            otherViews.push({ name: other.name, text: prevRoundObj.replies[other.seatId] });
+            otherViews.push({
+              name: other.name,
+              text: pickRelayedViewText(prevRoundObj, other.seatId)
+            });
           }
         });
       }
 
-      const prompt = buildPromptForSeat({
+      const { promptText, fileAttachment } = buildPayloadForSeat({
         seat,
         allParticipantNames: allNames,
         round: roundNumber,
         topic: state.topic,
         style,
+        relayMode,
         wordLimit,
         extraRule,
         otherViews,
-        interjection: interjectionText
+        interjection: interjectionText,
+        roundOneBgFile
       });
 
       try {
-        const replyText = await sendAndWaitReply(seat, prompt, `第 ${roundNumber} 輪`, stableSec);
+        const replyText = await sendAndWaitReply(
+          seat,
+          promptText,
+          `第 ${roundNumber} 輪`,
+          stableSec,
+          fileAttachment
+        );
+        const summaryText = extractCoreSummary(replyText);
         currentRoundReplies[seat.seatId] = replyText;
+        currentRoundSummaries[seat.seatId] = summaryText;
         appendTranscriptEntry({
           round: roundNumber,
           roundInterjection: interjectionText,
           slot: seat.seatId,
           color: seat.color,
           speaker: seat.name,
-          text: replyText
+          text: replyText,
+          summaryPreview: relayMode === 'summary' ? summaryText : ''
         });
       } catch (err) {
         if (!err.isSkipped && !state.stopRequested) {
@@ -1315,34 +1498,53 @@ async function executeSingleRound(roundNumber, interjectionText = '') {
       activeSeats.forEach((other) => {
         if (other.seatId === seat.seatId) return;
         if (currentRoundReplies[other.seatId]) {
-          otherViews.push({ name: other.name, text: currentRoundReplies[other.seatId] });
+          const relayed =
+            relayMode === 'summary'
+              ? currentRoundSummaries[other.seatId] ||
+                extractCoreSummary(currentRoundReplies[other.seatId])
+              : currentRoundReplies[other.seatId];
+          otherViews.push({ name: other.name, text: relayed });
         } else if (prevRoundObj && prevRoundObj.replies[other.seatId]) {
-          otherViews.push({ name: other.name, text: prevRoundObj.replies[other.seatId] });
+          otherViews.push({
+            name: other.name,
+            text: pickRelayedViewText(prevRoundObj, other.seatId)
+          });
         }
       });
 
-      const prompt = buildPromptForSeat({
+      const { promptText, fileAttachment } = buildPayloadForSeat({
         seat,
         allParticipantNames: allNames,
         round: roundNumber,
         topic: state.topic,
         style,
+        relayMode,
         wordLimit,
         extraRule,
         otherViews,
-        interjection: interjectionText
+        interjection: interjectionText,
+        roundOneBgFile
       });
 
       try {
-        const replyText = await sendAndWaitReply(seat, prompt, `第 ${roundNumber} 輪`, stableSec);
+        const replyText = await sendAndWaitReply(
+          seat,
+          promptText,
+          `第 ${roundNumber} 輪`,
+          stableSec,
+          fileAttachment
+        );
+        const summaryText = extractCoreSummary(replyText);
         currentRoundReplies[seat.seatId] = replyText;
+        currentRoundSummaries[seat.seatId] = summaryText;
         appendTranscriptEntry({
           round: roundNumber,
           roundInterjection: interjectionText,
           slot: seat.seatId,
           color: seat.color,
           speaker: seat.name,
-          text: replyText
+          text: replyText,
+          summaryPreview: relayMode === 'summary' ? summaryText : ''
         });
       } catch (err) {
         if (!err.isSkipped && !state.stopRequested) {
@@ -1361,11 +1563,16 @@ async function executeSingleRound(roundNumber, interjectionText = '') {
     }
   }
 
+  if (roundOneBgFile) {
+    state.bgFile.preUploaded = true;
+  }
+
   if (Object.keys(currentRoundReplies).length > 0) {
     state.roundsHistory.push({
       round: roundNumber,
       interjection: interjectionText,
-      replies: currentRoundReplies
+      replies: currentRoundReplies,
+      summaries: currentRoundSummaries
     });
     els.roundCounterBadge.textContent = `已完成 ${state.roundsHistory.length} 輪`;
     persistTranscriptSession();
@@ -1415,6 +1622,10 @@ async function startNewDiscussion() {
     alert(`偵測到【${names}】尚未登入帳號！\n請先在該視窗完成登入（登入後狀態會自動變成綠燈），再點擊開始討論。`);
     await openOrFocusSeatForLogin(loginBlockedSeats[0]);
     return;
+  }
+
+  if (state.bgFile) {
+    // 新一輪全新討論允許重新隨第 1 輪附帶背景文件（除非使用者剛手動點過「立即同步傳檔」）
   }
 
   const totalRounds = Math.max(1, Math.min(12, Number(els.roundsInput.value) || 3));
@@ -1504,20 +1715,30 @@ async function runFinalSummary() {
   state.stopRequested = false;
   updateControlButtons();
 
-  const summaryPrompt = buildSummaryPrompt({
+  const attachAsMd = Boolean(els.chkSummaryAsMd.checked);
+  const { promptText: summaryPrompt, fileAttachment } = buildSummaryPayload({
     topic: state.topic,
     style: els.styleSelect.value,
     transcriptEntries: state.transcriptEntries,
-    extraRule
+    extraRule,
+    attachAsMd
   });
 
-  addRoundDividerToTranscript('總結', '統整全場共識、分歧與具體行動建議');
+  addRoundDividerToTranscript(
+    '總結',
+    attachAsMd ? '已將全場完整逐字稿打包成 .md 檔上傳給主席 AI 統整' : '統整全場共識、分歧與具體行動建議'
+  );
 
   try {
-    setGlobalStatus('正在請主席 AI 統整全場討論結論...', 'running');
+    setGlobalStatus(
+      attachAsMd
+        ? '正在將完整紀錄打包為 .md 檔案上傳至主席 AI 並等待總結...'
+        : '正在請主席 AI 統整全場討論結論...',
+      'running'
+    );
     await Promise.allSettled(
       targetSeats.map(async (seat) => {
-        const reply = await sendAndWaitReply(seat, summaryPrompt, '總結', stableSec);
+        const reply = await sendAndWaitReply(seat, summaryPrompt, '總結', stableSec, fileAttachment);
         appendTranscriptEntry({
           round: '總結',
           slot: 'summary',
@@ -1587,7 +1808,10 @@ function appendTranscriptEntry(entry, shouldPersist = true) {
 
   const meta = document.createElement('div');
   meta.className = 'msg-meta';
-  meta.innerHTML = `<span>${escapeHtml(entry.speaker)}</span><span>${escapeHtml(timeStr)}</span>`;
+  const relayHintHtml = entry.summaryPreview
+    ? `<span class="relay-pill" title="下輪轉發給其他 AI 的濃縮摘要：\n${escapeHtml(entry.summaryPreview)}">✂️ 轉發摘要 ${entry.summaryPreview.length} 字</span>`
+    : '';
+  meta.innerHTML = `<span>${escapeHtml(entry.speaker)}${relayHintHtml}</span><span>${escapeHtml(timeStr)}</span>`;
 
   const body = document.createElement('div');
   body.className = 'msg-body';
@@ -1710,14 +1934,76 @@ els.btnStop.addEventListener('click', () => {
 els.btnNextRound.addEventListener('click', runAdditionalRound);
 els.btnSummarize.addEventListener('click', runFinalSummary);
 
+// ==================== 開局背景 .md / .txt 檔案選擇與同步上傳 ====================
+els.btnPickBgFile.addEventListener('click', () => {
+  els.bgFileInput.value = '';
+  els.bgFileInput.click();
+});
+
+els.bgFileInput.addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) {
+    alert('檔案過大（建議小於 5 MB 的 .md / .txt 文字檔）');
+    return;
+  }
+  const content = await file.text();
+  state.bgFile = {
+    name: file.name,
+    content,
+    sizeBytes: file.size,
+    preUploaded: false
+  };
+  const kb = (file.size / 1024).toFixed(1);
+  els.bgFileNameLabel.textContent = `📄 ${file.name} (${kb} KB)`;
+  els.bgFileNameLabel.title = file.name;
+  els.bgFileChip.classList.remove('hidden');
+});
+
+els.btnClearBgFile.addEventListener('click', () => {
+  state.bgFile = null;
+  els.bgFileInput.value = '';
+  els.bgFileChip.classList.add('hidden');
+});
+
+els.btnPreUploadBgFile.addEventListener('click', async () => {
+  if (!state.bgFile) return;
+  await refreshTabsAndStatus();
+  const readySeats = state.seats.filter((s) => s.enabled && s.tabId);
+  if (readySeats.length === 0) {
+    alert('請先開啟並登入要接收檔案的 AI 分頁！');
+    return;
+  }
+  els.btnPreUploadBgFile.disabled = true;
+  els.btnPreUploadBgFile.textContent = '⏳ 傳檔中...';
+  let okCount = 0;
+  await Promise.allSettled(
+    readySeats.map(async (seat) => {
+      const res = await sendToSeatTab(seat, {
+        action: 'ATTACH_FILE_ONLY',
+        fileAttachment: { name: state.bgFile.name, content: state.bgFile.content }
+      });
+      if (res && res.ok) okCount++;
+    })
+  );
+  state.bgFile.preUploaded = okCount > 0;
+  els.btnPreUploadBgFile.disabled = false;
+  els.btnPreUploadBgFile.textContent = okCount > 0 ? `✅ 已掛載 (${okCount})` : '⚠️ 請隨第1輪送出';
+  setTimeout(() => {
+    if (els.btnPreUploadBgFile) els.btnPreUploadBgFile.textContent = '📤 立即同步傳檔';
+  }, 3000);
+});
+
 [
   els.topicInput,
+  els.relayModeSelect,
   els.styleSelect,
   els.turnOrderSelect,
   els.roundsInput,
   els.wordLimitInput,
   els.stableSecInput,
-  els.extraRuleInput
+  els.extraRuleInput,
+  els.chkSummaryAsMd
 ].forEach((input) => input.addEventListener('change', saveSettings));
 
 els.btnCopyTranscript.addEventListener('click', async () => {

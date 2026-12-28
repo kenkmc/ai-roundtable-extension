@@ -484,6 +484,68 @@ textarea {
   gap: 6px;
 }
 
+.summary-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.checkbox-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-inline code {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+/* Background .md File Bar */
+.bg-file-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bg-file-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 6px;
+  padding: 3px 7px;
+  max-width: 100%;
+}
+
+.bg-file-name {
+  font-size: 11px;
+  color: #7dd3fc;
+  font-weight: 600;
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-pill {
+  font-size: 10px;
+  font-weight: 500;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  padding: 1px 6px;
+  border-radius: 99px;
+  margin-left: 6px;
+}
+
 /* Transcript */
 .badge-muted {
   font-size: 11px;

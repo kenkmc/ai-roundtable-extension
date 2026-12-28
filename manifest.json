@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI 圓桌會議室 (Universal Multi-AI Roundtable)",
-  "version": "2.0.0",
-  "description": "通用型免 API 多 AI 圓桌討論工具：自由選擇任意網頁版 AI，導向登入並自動並排視窗，進行多輪交叉討論、辯論、投票與總結。",
+  "version": "2.1.0",
+  "description": "通用型免 API 多 AI 圓桌討論工具：支援精華摘要轉發與自動上載 .md 檔案，自由選擇網頁版 AI 並排進行多輪討論、辯論、投票與總結。",
   "permissions": [
     "tabs",
     "scripting",

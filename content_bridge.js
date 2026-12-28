@@ -2,10 +2,10 @@
 // 原生支援 ChatGPT、Gemini、Claude、DeepSeek、Grok、Meta Muse、Meta AI、Perplexity、Copilot、Qwen、Kimi、Mistral、Poe 及任意自訂 AI 聊天網頁
 
 (function () {
-  if (window.__AI_ROUNDTABLE_BRIDGE_V2__) {
+  if (window.__AI_ROUNDTABLE_BRIDGE_V2_1__) {
     return;
   }
-  window.__AI_ROUNDTABLE_BRIDGE_V2__ = true;
+  window.__AI_ROUNDTABLE_BRIDGE_V2_1__ = true;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -354,6 +354,173 @@
         data: text
       })
     );
+  }
+
+  // ==================== 2.5 跨平台免對話框自動上載 .md / .txt 檔案 ====================
+  function isImageOnlyAccept(acceptStr) {
+    if (!acceptStr) return false;
+    const lower = acceptStr.toLowerCase().trim();
+    if (!lower || lower.includes('*/*') || lower.includes('text/') || lower.includes('.md') || lower.includes('.txt') || lower.includes('.pdf')) {
+      return false;
+    }
+    // 若僅允許 image/*、video/*、audio/*，則不可用來上傳 .md 文字檔
+    const parts = lower.split(',').map((s) => s.trim());
+    return parts.every(
+      (p) =>
+        p.startsWith('image/') ||
+        p.startsWith('video/') ||
+        p.startsWith('audio/') ||
+        /^\.(png|jpe?g|gif|webp|bmp|svg|mp4|mp3|wav)$/.test(p)
+    );
+  }
+
+  function findBestFileInput(inputEl) {
+    const allInputs = Array.from(document.querySelectorAll('input[type="file"]:not([disabled])')).filter(
+      (el) => !isImageOnlyAccept(el.getAttribute('accept'))
+    );
+    if (allInputs.length === 0) return null;
+
+    // 優先選擇與聊天輸入框同一個表單或鄰近容器內的 input[type="file"]
+    let container = inputEl?.closest('form, fieldset') || inputEl?.parentElement;
+    for (let d = 0; d < 6 && container && container !== document.body; d++) {
+      const localMatch = allInputs.find((fi) => container.contains(fi));
+      if (localMatch) return localMatch;
+      container = container.parentElement;
+    }
+    return allInputs[allInputs.length - 1];
+  }
+
+  function getComposerContainer(inputEl) {
+    return (
+      inputEl?.closest('form, fieldset') ||
+      inputEl?.parentElement?.parentElement?.parentElement ||
+      inputEl?.parentElement ||
+      document.body
+    );
+  }
+
+  function isComposerUploading(composerRoot) {
+    if (!composerRoot) return false;
+    const busySelectors = [
+      '[role="progressbar"]',
+      '[aria-busy="true"]',
+      'mat-progress-spinner',
+      'mat-spinner',
+      '.animate-spin'
+    ];
+    for (const sel of busySelectors) {
+      try {
+        const found = Array.from(composerRoot.querySelectorAll(sel)).some(isVisible);
+        if (found) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  async function attachFileToComposer(inputEl, fileAttachment) {
+    if (!fileAttachment || !fileAttachment.content) {
+      return { attached: false, reason: '無檔案內容' };
+    }
+
+    const fileName = fileAttachment.name || 'roundtable_context.md';
+    // 使用 text/plain 相容性最高，可同時通過 text/*、text/plain 及 .md/.txt 副檔名白名單檢查
+    const mimeType = fileAttachment.mimeType || 'text/plain';
+    const fileObj = new File([fileAttachment.content], fileName, {
+      type: mimeType,
+      lastModified: Date.now()
+    });
+
+    const composerRoot = getComposerContainer(inputEl);
+    const beforeSnapshotLen = (composerRoot.innerHTML || '').length;
+    const baseNameNoExt = fileName.replace(/\.[^.]+$/, '');
+
+    const hasAttachmentAppeared = () => {
+      const currentHtml = composerRoot.innerHTML || '';
+      if (composerRoot.textContent && composerRoot.textContent.includes(baseNameNoExt)) {
+        return true;
+      }
+      return Math.abs(currentHtml.length - beforeSnapshotLen) > 120;
+    };
+
+    // 策略 1：直接注入現有的 <input type="file">
+    const fileInput = findBestFileInput(inputEl);
+    if (fileInput) {
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(fileObj);
+        const nativeFilesSetter = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'files'
+        )?.set;
+        if (nativeFilesSetter) {
+          nativeFilesSetter.call(fileInput, dt.files);
+        } else {
+          fileInput.files = dt.files;
+        }
+        fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(650);
+        if (hasAttachmentAppeared() || isComposerUploading(composerRoot)) {
+          return { attached: true, method: 'file_input' };
+        }
+      } catch (_) {}
+    }
+
+    // 策略 2：模擬拖放檔案 (Drag & Drop) 至輸入框與外層 Dropzone
+    try {
+      const dtDrop = new DataTransfer();
+      dtDrop.items.add(fileObj);
+      const targets = [inputEl, composerRoot].filter(Boolean);
+      for (const target of targets) {
+        ['dragenter', 'dragover', 'drop'].forEach((evtName) => {
+          const evt = new DragEvent(evtName, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer: dtDrop
+          });
+          target.dispatchEvent(evt);
+        });
+        await sleep(550);
+        if (hasAttachmentAppeared() || isComposerUploading(composerRoot)) {
+          return { attached: true, method: 'drag_drop' };
+        }
+      }
+    } catch (_) {}
+
+    // 策略 3：模擬剪貼簿貼上檔案 (Clipboard Paste File)
+    try {
+      inputEl.focus();
+      const dtPaste = new DataTransfer();
+      dtPaste.items.add(fileObj);
+      const pasteEvt = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dtPaste
+      });
+      inputEl.dispatchEvent(pasteEvt);
+      await sleep(600);
+      if (hasAttachmentAppeared() || isComposerUploading(composerRoot)) {
+        return { attached: true, method: 'clipboard_paste' };
+      }
+    } catch (_) {}
+
+    return { attached: false, reason: '此網頁介面未接受自動檔案注入' };
+  }
+
+  async function waitForUploadAndSendReady(platform, inputEl, customConfig, maxWaitMs = 12000) {
+    const composerRoot = getComposerContainer(inputEl);
+    // 先給予至少 900ms 讓前端啟動上傳狀態
+    await sleep(900);
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      const uploading = isComposerUploading(composerRoot);
+      const sendBtn = findSendButton(platform, inputEl, customConfig);
+      if (!uploading && sendBtn) {
+        return sendBtn;
+      }
+      await sleep(350);
+    }
+    return findSendButton(platform, inputEl, customConfig);
   }
 
   // ==================== 3. 尋找並點擊「送出」按鈕（含自我修復驗證） ====================
@@ -1036,6 +1203,27 @@
       return false;
     }
 
+    if (msg.action === 'ATTACH_FILE_ONLY') {
+      (async () => {
+        try {
+          const inputEl = findInputElement(msg.customConfig);
+          if (!inputEl) {
+            sendResponse({ ok: false, error: '找不到聊天輸入框，請先登入或點選校正' });
+            return;
+          }
+          const attachRes = await attachFileToComposer(inputEl, msg.fileAttachment);
+          sendResponse({
+            ok: attachRes.attached,
+            method: attachRes.method,
+            error: attachRes.attached ? null : attachRes.reason
+          });
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || String(err) });
+        }
+      })();
+      return true;
+    }
+
     if (msg.action === 'PREPARE_AND_SEND') {
       (async () => {
         try {
@@ -1051,34 +1239,58 @@
             return;
           }
 
-          startTrackingSession(msg.text, inputEl, msg.customConfig);
+          let finalPromptText = msg.text || '';
+          let fileAttached = false;
+          let fallbackEmbedded = false;
 
-          await insertTextIntoEditor(inputEl, msg.text);
-          await sleep(280);
+          // 若本輪帶有 .md / .txt 檔案附件，先執行自動掛載檔案
+          if (msg.fileAttachment && msg.fileAttachment.content) {
+            const attachRes = await attachFileToComposer(inputEl, msg.fileAttachment);
+            fileAttached = attachRes.attached;
+            if (!fileAttached) {
+              // 優雅降級：若該網站不支援檔案上傳，自動將檔案內容附於提示詞內，確保討論不中斷
+              fallbackEmbedded = true;
+              finalPromptText = `${finalPromptText}\n\n--- 附件內容 (${msg.fileAttachment.name || 'context.md'}) ---\n${msg.fileAttachment.content}`;
+            }
+          }
 
-          const sendBtn = findSendButton(platform, inputEl, msg.customConfig);
+          startTrackingSession(finalPromptText, inputEl, msg.customConfig);
+
+          await insertTextIntoEditor(inputEl, finalPromptText);
+
+          // 若有上傳檔案，等待檔案上傳進度完成且送出按鈕可用後再點擊送出
+          let sendBtn = null;
+          if (fileAttached) {
+            sendBtn = await waitForUploadAndSendReady(platform, inputEl, msg.customConfig, 14000);
+          } else {
+            await sleep(280);
+            sendBtn = findSendButton(platform, inputEl, msg.customConfig);
+          }
+
           if (sendBtn) {
             triggerHumanClick(sendBtn);
-            await sleep(450);
+            await sleep(500);
           }
 
-          if (!hasInputCleared(inputEl, msg.text)) {
+          if (!hasInputCleared(inputEl, finalPromptText)) {
             triggerEnterKey(inputEl);
-            await sleep(450);
+            await sleep(500);
           }
 
-          if (!hasInputCleared(inputEl, msg.text)) {
+          if (!hasInputCleared(inputEl, finalPromptText)) {
             const retryBtn = findSendButton(platform, inputEl, msg.customConfig);
             if (retryBtn) {
               triggerHumanClick(retryBtn);
-              await sleep(400);
+              await sleep(450);
             }
           }
 
           sendResponse({
             ok: true,
             platform,
-            cleared: hasInputCleared(inputEl, msg.text)
+            fileAttached,
+            fallbackEmbedded,
+            cleared: hasInputCleared(inputEl, finalPromptText)
           });
         } catch (err) {
           sendResponse({
